@@ -1,0 +1,23 @@
+{
+    "name": "refresh-materialized-view",
+    "version": "1.0.0",
+    "private": true,
+    "devDependencies": {
+        "@types/aws-lambda": "^8.10.150",
+        "@types/pg": "^8.15.5",
+        "esbuild": "^0.25.0",
+        "serverless": "^4.35.1",
+        "typescript": "^5.8.3"
+    },
+    "dependencies": {
+        "@aws-sdk/client-sqs": "^3.758.0",
+        "pg": "^8.16.0"
+    },
+    "scripts": {
+        "sls": "node --use-system-ca ./node_modules/serverless/run.js",
+        "deployqa": "npm run build && npm run sls -- deploy --stage qa --verbose",
+        "deployprod": "npm run build && npm run sls -- deploy --stage prod --verbose",
+        "deploydev": "npm run build && npm run sls -- deploy --stage dev --verbose",
+        "build": "tsc"
+    }
+}

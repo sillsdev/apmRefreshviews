@@ -1,0 +1,34 @@
+service: refresh-materialized-view
+
+configValidationMode: "error"
+
+provider:
+  name: aws
+  runtime: nodejs24.x
+  region: us-east-1
+  stage: ${opt:stage, 'dev'}
+  timeout: 900
+  memorySize: 256
+  environment: ${file(./serverless.env.yml):${sls:stage}}
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - sqs:SendMessage
+            - sqs:GetQueueAttributes
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+          Resource:
+            - arn:aws:sqs:${self:provider.region}:${aws:accountId}:APMRefreshmaterializedQueue-${sls:stage}
+
+functions:
+  refreshMaterialized:
+    handler: dist/handler.refreshMaterialized
+    name: ${self:service}-${sls:stage}
+    reservedConcurrency: 2
+    events:
+      - sqs:
+          arn: arn:aws:sqs:${self:provider.region}:${aws:accountId}:APMRefreshmaterializedQueue-${sls:stage}
+          batchSize: 10
+          maximumBatchingWindow: 20
