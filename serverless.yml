@@ -27,6 +27,8 @@ functions:
     handler: dist/handler.refreshMaterialized
     name: ${self:service}-${sls:stage}
     reservedConcurrency: 2
+    # Intentional: follow-up refresh enqueues to the same SQS queue that triggers this function.
+    recursiveLoop: Allow
     events:
       - sqs:
           arn: arn:aws:sqs:${self:provider.region}:${aws:accountId}:APMRefreshmaterializedQueue-${sls:stage}
