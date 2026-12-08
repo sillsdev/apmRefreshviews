@@ -27,8 +27,72 @@ functions:
     handler: dist/handler.refreshMaterialized
     name: ${self:service}-${sls:stage}
     reservedConcurrency: 2
+    # Intentional: follow-up refresh enqueues to the same SQS queue that triggers this function.
+    recursiveLoop: Allow
     events:
       - sqs:
           arn: arn:aws:sqs:${self:provider.region}:${aws:accountId}:APMRefreshmaterializedQueue-${sls:stage}
           batchSize: 10
           maximumBatchingWindow: 20
+
+# Alarms so a stuck refresh is noticed in minutes, not days.
+# To get notified, deploy with ALARM_TOPIC_ARN set to an SNS topic ARN; without it the alarms
+# still change state in the CloudWatch console but send nothing.
+resources:
+  Conditions:
+    HasAlarmTopic:
+      Fn::Not:
+        - Fn::Equals:
+            - ${env:ALARM_TOPIC_ARN, 'none'}
+            - none
+  Resources:
+    RefreshErrorsAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: ${self:service}-${sls:stage}-errors
+        AlarmDescription: Materialized view refresh is failing; published content is not being updated.
+        Namespace: AWS/Lambda
+        MetricName: Errors
+        Dimensions:
+          - Name: FunctionName
+            Value: ${self:service}-${sls:stage}
+        Statistic: Sum
+        Period: 900
+        EvaluationPeriods: 1
+        Threshold: 3
+        ComparisonOperator: GreaterThanOrEqualToThreshold
+        TreatMissingData: notBreaching
+        AlarmActions:
+          Fn::If:
+            - HasAlarmTopic
+            - - ${env:ALARM_TOPIC_ARN, 'none'}
+            - Ref: AWS::NoValue
+    SnapshotProblemsMetricFilter:
+      Type: AWS::Logs::MetricFilter
+      DependsOn: RefreshMaterializedLogGroup
+      Properties:
+        LogGroupName: /aws/lambda/${self:service}-${sls:stage}
+        FilterPattern: '?SNAPSHOT_FAILED ?SNAPSHOT_DUPLICATES'
+        MetricTransformations:
+          - MetricNamespace: APM/RefreshMaterialized
+            MetricName: SnapshotProblems-${sls:stage}
+            MetricValue: "1"
+            DefaultValue: 0
+    SnapshotProblemsAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: ${self:service}-${sls:stage}-snapshot-problems
+        AlarmDescription: vwmpublished has rows that collide on the snapshot key, or the snapshot failed; deletion tracking is incomplete.
+        Namespace: APM/RefreshMaterialized
+        MetricName: SnapshotProblems-${sls:stage}
+        Statistic: Sum
+        Period: 3600
+        EvaluationPeriods: 1
+        Threshold: 1
+        ComparisonOperator: GreaterThanOrEqualToThreshold
+        TreatMissingData: notBreaching
+        AlarmActions:
+          Fn::If:
+            - HasAlarmTopic
+            - - ${env:ALARM_TOPIC_ARN, 'none'}
+            - Ref: AWS::NoValue
