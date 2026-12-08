@@ -117,15 +117,33 @@ const VW_SECTION_PARENT_MATCH = (parent: string) => `
   AND ${parent}.sectionid = d.sectionid
 `;
 
+/**
+ * Copies vwmpublished into the snapshot. Rows that collide on the snapshot primary key are skipped
+ * (ON CONFLICT DO NOTHING) instead of failing the insert: a duplicate in vwmpublished must never
+ * stop the view from being refreshed. Returns how many rows were read and how many were kept.
+ */
 const SNAPSHOT_VWMPUBLISHED_SQL = `
-INSERT INTO vwmpublished_snapshot (
-  refresh_id, bid, bibleid, book, bookid, startchapter, endchapter, movementid, sectionid, passageid, passagetype,
-  ispublic, isbeta, isobthelps
+WITH src AS (
+  SELECT $1::integer AS refresh_id, bid, bibleid, COALESCE(book, '') AS book, COALESCE(bookid, 0) AS bookid,
+         COALESCE(startchapter, 0) AS startchapter, COALESCE(endchapter, 0) AS endchapter,
+         COALESCE(movementid, 0) AS movementid, sectionid, passageid,
+         COALESCE(passagetype, '') AS passagetype, ispublic, isbeta, isobthelps
+  FROM vwmpublished
+),
+ins AS (
+  INSERT INTO vwmpublished_snapshot (
+    refresh_id, bid, bibleid, book, bookid, startchapter, endchapter, movementid, sectionid, passageid, passagetype,
+    ispublic, isbeta, isobthelps
+  )
+  SELECT * FROM src
+  ON CONFLICT DO NOTHING
+  RETURNING 1
 )
-SELECT $1, bid, bibleid, COALESCE(book, ''), COALESCE(bookid, 0), COALESCE(startchapter, 0), COALESCE(endchapter, 0),
-       COALESCE(movementid, 0), sectionid, passageid,
-       COALESCE(passagetype, ''), ispublic, isbeta, isobthelps
-FROM vwmpublished`;
+SELECT (SELECT count(*) FROM src) AS source_rows, (SELECT count(*) FROM ins) AS inserted_rows`;
+
+/** Log markers matched by the CloudWatch metric filter in serverless.yml. */
+const SNAPSHOT_DUPLICATES_MARKER = "SNAPSHOT_DUPLICATES";
+const SNAPSHOT_FAILED_MARKER = "SNAPSHOT_FAILED";
 
 const RECORD_VWMPUBLISHED_DELETIONS_SQL = `
 WITH channels AS (
@@ -378,10 +396,37 @@ async function enqueueFollowUpRefresh(sqs: SQSClient, queueUrl: string): Promise
   );
 }
 
-async function snapshotVwmpublished(client: Client, refreshId: number): Promise<number> {
-  await clearVwmpublishedSnapshot(client, refreshId);
-  const result = await client.query(SNAPSHOT_VWMPUBLISHED_SQL, [refreshId]);
-  return result.rowCount ?? 0;
+/**
+ * Takes the pre-refresh snapshot of vwmpublished. Returns true when the snapshot is usable for
+ * deletion tracking. Any failure is logged and returns false, so the caller still refreshes the view.
+ */
+async function snapshotVwmpublished(client: Client, refreshId: number): Promise<boolean> {
+  try {
+    await clearVwmpublishedSnapshot(client, refreshId);
+    const { rows } = await client.query<{ source_rows: string; inserted_rows: string }>(
+      SNAPSHOT_VWMPUBLISHED_SQL,
+      [refreshId],
+    );
+    const sourceRows = Number(rows[0]?.source_rows ?? 0);
+    const insertedRows = Number(rows[0]?.inserted_rows ?? 0);
+    if (insertedRows < sourceRows) {
+      console.warn(
+        `${SNAPSHOT_DUPLICATES_MARKER}: refresh ${refreshId} skipped ${sourceRows - insertedRows} of ${sourceRows} vwmpublished rows that collide on the vwmpublished_snapshot key; deletions for those rows may not be recorded`,
+      );
+    }
+    return true;
+  } catch (err) {
+    console.error(
+      `${SNAPSHOT_FAILED_MARKER}: refresh ${refreshId} could not snapshot vwmpublished; refreshing without deletion tracking`,
+      err,
+    );
+    try {
+      await clearVwmpublishedSnapshot(client, refreshId);
+    } catch (cleanupErr) {
+      console.error(`${SNAPSHOT_FAILED_MARKER}: could not clear snapshot for refresh ${refreshId}`, cleanupErr);
+    }
+    return false;
+  }
 }
 
 async function clearVwmpublishedSnapshot(client: Client, refreshId: number): Promise<void> {
@@ -495,22 +540,26 @@ async function refreshMaterializedViews(client: Client): Promise<void> {
   );
 
   for (const viewName of MATERIALIZED_VIEWS) {
+    let snapshotOk = false;
     if (viewName === VWMPUBLISHED_VIEW) {
-      await snapshotVwmpublished(client, refreshId);
+      snapshotOk = await snapshotVwmpublished(client, refreshId);
     }
 
     await refreshMaterializedView(client, viewName);
 
     if (viewName === VWMPUBLISHED_VIEW) {
-      const deleted = await recordVwmpublishedDeletions(client, refreshId);
+      // Deletions are found by diffing the snapshot against the refreshed view; skip that without a snapshot.
+      const deleted = snapshotOk ? await recordVwmpublishedDeletions(client, refreshId) : undefined;
       const restored = await clearRepublishedDeletions(client);
-      if (deleted.total > 0 || restored > 0) {
+      if ((deleted?.total ?? 0) > 0 || restored > 0) {
         console.log(
-          `vwmpublished deletions: ${deleted.total} recorded, ${restored} cleared (${deleted.passages} passage)`,
+          `vwmpublished deletions: ${deleted?.total ?? 0} recorded, ${restored} cleared (${deleted?.passages ?? 0} passage)`,
         );
       }
 
-      await clearVwmpublishedSnapshot(client, refreshId);
+      if (snapshotOk) {
+        await clearVwmpublishedSnapshot(client, refreshId);
+      }
     }
   }
 

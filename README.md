@@ -107,6 +107,20 @@ Remove-Item -Recurse -Force node_modules
 npm install
 ```
 
+## Failure handling and alarms
+
+A problem with deletion tracking never blocks the refresh itself:
+
+- If rows in `vwmpublished` collide on the `vwmpublished_snapshot` primary key, the extra rows are skipped and a `SNAPSHOT_DUPLICATES` warning is logged. Deletions for those rows may be missed.
+- If the snapshot fails for any other reason, `SNAPSHOT_FAILED` is logged, the views are still refreshed, and deletion recording is skipped for that run.
+
+`serverless.yml` creates two CloudWatch alarms per stage: `refresh-materialized-view-{stage}-errors` (3+ Lambda errors in 15 minutes) and `refresh-materialized-view-{stage}-snapshot-problems` (any `SNAPSHOT_*` log line in an hour). To be notified, set `ALARM_TOPIC_ARN` to an SNS topic ARN before deploying:
+
+```powershell
+$env:ALARM_TOPIC_ARN = "arn:aws:sns:us-east-1:<account>:<topic>"
+npm run deployprod
+```
+
 ## Handler
 
 - **Entry:** `handler.ts` → compiled to `dist/handler.js`
